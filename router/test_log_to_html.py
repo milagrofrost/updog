@@ -414,7 +414,7 @@ class Main(unittest.TestCase):
             self.write_log(log, ALL_UP)
             m.main(log, out, state_dir, os.path.join(d, 'none.log'))
             self.assertEqual(sorted(os.listdir(os.path.dirname(out))), ['index.html', 'outages.json'])
-            self.assertEqual(os.listdir(state_dir), ['history.json'])
+            self.assertEqual(sorted(os.listdir(state_dir)), ['crosscheck.json', 'history.json'])
 
     def test_public_json_has_the_outages(self):
         with tempfile.TemporaryDirectory() as d:
@@ -460,6 +460,154 @@ class Main(unittest.TestCase):
                 m.main(log, out, d, os.path.join(d, 'none.log'))
             with open(saved) as f:
                 self.assertEqual(f.read(), '{broken')
+
+
+def tunnel(seconds, state, first=False):
+    return at(seconds), state, first
+
+
+class TerminatedCountsAsLost(unittest.TestCase):
+    """Newer cloudflared often logs only 'Connection terminated' when the connection drops."""
+
+    def test_terminated_alone_can_empty_the_connections(self):
+        lines = ALL_UP + [line(10, m.LOST, 2), line(11, m.TERMINATED, 0), line(12, m.TERMINATED, 1),
+                          line(13, m.TERMINATED, 3), line(100, m.REGISTERED, 1)]
+        self.assertEqual(outages(lines)[0], [(13, 100)])
+
+    def test_terminated_for_a_connection_that_was_already_down_is_ignored(self):
+        lines = ALL_UP + [line(10, m.LOST, 2), line(11, m.TERMINATED, 2), line(21, m.REGISTERED, 2)]
+        self.assertEqual(outages(lines)[0], [])
+
+
+class ReadyOutages(unittest.TestCase):
+    NOW = at(100000)
+
+    def test_no_connections_is_an_outage_until_ready_again(self):
+        events = [tunnel(0, 'ready', True), tunnel(100, 'none'), tunnel(280, 'ready')]
+        found, coverage = m.ready_outages(events, [], self.NOW)
+        self.assertEqual(found, [(at(100), at(280), False)])
+        self.assertEqual(coverage, [(at(0), self.NOW)])
+
+    def test_cloudflared_not_answering_counts_as_a_restart(self):
+        events = [tunnel(0, 'ready', True), tunnel(100, 'unreachable'), tunnel(120, 'ready')]
+        self.assertEqual(m.ready_outages(events, [], self.NOW)[0], [(at(100), at(120), True)])
+
+    def test_still_down_has_no_end(self):
+        events = [tunnel(0, 'ready', True), tunnel(100, 'none')]
+        self.assertEqual(m.ready_outages(events, [], self.NOW)[0], [(at(100), None, False)])
+
+    def test_a_probe_that_starts_with_the_tunnel_down_is_not_an_outage(self):
+        events = [tunnel(0, 'none', True), tunnel(60, 'ready')]
+        self.assertEqual(m.ready_outages(events, [], self.NOW)[0], [])
+
+    def test_outage_open_when_the_probe_restarts_ends_when_it_sees_ready(self):
+        events = [tunnel(0, 'ready', True), tunnel(100, 'none'), tunnel(500, 'ready', True)]
+        found, coverage = m.ready_outages(events, [at(0), at(300)], self.NOW)
+        self.assertEqual(found, [(at(100), at(500), False)])
+        self.assertEqual(coverage, [(at(0), at(300)), (at(500), self.NOW)])
+
+    def test_an_answer_it_does_not_understand_ends_coverage(self):
+        events = [tunnel(0, 'ready', True), tunnel(100, 'unknown'), tunnel(200, 'none')]
+        found, coverage = m.ready_outages(events, [], self.NOW)
+        self.assertEqual(coverage, [(at(0), at(100)), (at(200), self.NOW)])
+        self.assertEqual(found, [(at(200), None, False)])
+
+
+class ReadTunnel(unittest.TestCase):
+    def test_reads_tunnel_lines_and_skips_the_rest(self):
+        lines = ['{"time":"2026-11-02T12:00:00Z","tunnel":"ready","connections":4,"first":1}\n',
+                 '{"time":"2026-11-02T12:01:00Z","link":"up","internet":1}\n',
+                 'garbage\n',
+                 '{"time":"2026-11-02T12:02:00Z","tunnel":"none","connections":0}\n']
+        self.assertEqual(m.read_tunnel(lines), [(at(0), 'ready', True), (at(120), 'none', False)])
+
+    def test_tunnel_lines_are_not_probe_states_but_count_as_seen(self):
+        states, reboots, seen = m.read_probe(['{"time":"2026-11-02T12:00:00Z","tunnel":"ready","connections":4}\n'])
+        self.assertEqual((states, reboots, seen), ([], [], [at(0)]))
+
+
+class MergeOutages(unittest.TestCase):
+    def test_the_log_only_fills_in_where_ready_was_not_recording(self):
+        covered = [(at(1000), at(9000))]
+        from_log = [(at(100), at(200), False), (at(2000), at(2100), False)]
+        ready = [(at(3000), at(3100), False)]
+        self.assertEqual(m.merge_outages(ready, from_log, covered),
+                         [(at(100), at(200), False), (at(3000), at(3100), False)])
+
+
+class TunnelDisagreements(unittest.TestCase):
+    NOW = at(100000)
+    COVERED = [(at(0), at(100000))]
+
+    def test_same_outage_a_minute_apart_agrees(self):
+        self.assertEqual(m.tunnel_disagreements([(at(100), at(300), False)], [(at(160), at(310), False)],
+                                                self.COVERED, self.NOW), [])
+
+    def test_log_saw_one_that_ready_did_not(self):
+        found = m.tunnel_disagreements([(at(100), at(300), False)], [], self.COVERED, self.NOW)
+        self.assertEqual(found, [('log_only', at(100), at(300))])
+
+    def test_ready_saw_one_that_the_log_did_not(self):
+        found = m.tunnel_disagreements([], [(at(100), at(300), False)], self.COVERED, self.NOW)
+        self.assertEqual(found, [('ready_only', at(100), at(300))])
+
+    def test_log_outages_outside_coverage_are_not_compared(self):
+        self.assertEqual(m.tunnel_disagreements([(at(-500), at(-400), False)], [], self.COVERED, self.NOW), [])
+
+    def test_a_still_going_ready_outage_is_not_reported_yet(self):
+        self.assertEqual(m.tunnel_disagreements([], [(at(100), None, False)], self.COVERED, self.NOW), [])
+
+
+class CrossCheck(unittest.TestCase):
+    NOW = at(100000)
+
+    def windows(self, *states):
+        return m.probe_trouble_windows(list(states))
+
+    def test_broken_stretch_that_ends_is_a_window(self):
+        found = self.windows(state(0), state(100, internet=0), state(400))
+        self.assertEqual(found, [(at(100), at(400))])
+
+    def test_link_down_and_missing_route_count_as_broken(self):
+        self.assertEqual(len(self.windows(state(0), state(10, link='down'), state(20), state(30, route=0), state(40))), 2)
+
+    def test_a_stretch_still_going_has_no_end(self):
+        self.assertEqual(self.windows(state(0), state(100, internet=0)), [(at(100), None)])
+
+    def row(self, start, end):
+        return {'start': m.to_time_str(at(start)), 'end': m.to_time_str(at(end)), 'section': 'unclear', 'cause': 'x'}
+
+    def test_short_blips_are_ignored(self):
+        self.assertEqual(m.find_disagreements([(at(100), at(120))], [], self.NOW), [])
+
+    def test_unfinished_stretches_are_left_for_the_tunnel_to_notice(self):
+        self.assertEqual(m.find_disagreements([(at(100), None)], [], self.NOW), [])
+
+    def test_a_stretch_with_no_outage_is_reported(self):
+        self.assertEqual(m.find_disagreements([(at(100), at(400))], [], self.NOW), [(at(100), at(400))])
+
+    def test_an_outage_the_tunnel_noticed_late_explains_it(self):
+        rows = [self.row(280, 420)]
+        self.assertEqual(m.find_disagreements([(at(100), at(400))], rows, self.NOW), [])
+
+    def test_writes_each_new_case_to_the_log_once(self):
+        history = {'rows': []}
+        states = [state(0), state(100, internet=0), state(400)]
+        warnings = []
+        original = m.warn
+        m.warn = warnings.append
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                m.write_crosscheck(history, states, self.NOW, d)
+                self.assertEqual(warnings, [])  # the first run only records what is already there
+                m.write_crosscheck({'rows': []}, states + [state(500, internet=0), state(900)], self.NOW, d)
+                self.assertEqual(len(warnings), 1)
+                m.write_crosscheck({'rows': []}, states + [state(500, internet=0), state(900)], self.NOW, d)
+                self.assertEqual(len(warnings), 1)
+                with open(os.path.join(d, 'crosscheck.json')) as f:
+                    self.assertEqual(len(json.load(f)['items']), 2)
+        finally:
+            m.warn = original
 
 
 if __name__ == '__main__':
