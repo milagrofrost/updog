@@ -13,6 +13,7 @@ file. wan-monitor.log is the older record from before the probe did all of this.
 
 import json
 import os
+import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -26,6 +27,8 @@ TIMEZONE = pytz.timezone('US/Eastern')
 
 REGISTERED = 'Registered tunnel connection'
 LOST = 'Lost connection with the edge'
+# Newer cloudflared often logs only this for a dropped connection, with no LOST line.
+TERMINATED = 'Connection terminated'
 STARTING = 'Starting tunnel'
 SHUTDOWN_PREFIX = 'Initiating graceful shutdown'
 
@@ -56,6 +59,18 @@ MIN_INTERNET_DOWN_SECONDS = 30
 MAX_START_CORRECTION = timedelta(minutes=10)
 # The probe logs a heartbeat every hour, so longer silence means it wasn't running.
 MAX_SILENCE = timedelta(minutes=70)
+# The tunnel is the judge of whether there was an outage. If the probe saw the
+# connection broken for at least this long and the history has no outage there,
+# the tunnel parsing has probably gone wrong, so say so.
+CROSSCHECK_MIN_SECONDS = 30
+# The probe polls cloudflared's /ready endpoint and logs when the tunnel's state changes.
+# That is the main record of tunnel outages. The cloudflared log only fills in for
+# times the probe wasn't recording, and is compared against it.
+TUNNEL_READY = 'ready'
+TUNNEL_UNKNOWN = 'unknown'
+TUNNEL_UNREACHABLE = 'unreachable'
+# The two records won't agree to the second, so allow this much when matching them.
+TUNNEL_MATCH_SLACK = timedelta(seconds=120)
 
 SECTIONS = [
     (ISP, "ISP", "The modem was reachable but the internet wasn't."),
@@ -147,7 +162,7 @@ def find_outages(events):
             if outage_start is not None:
                 outages.append((outage_start, time, restarted))
                 outage_start = None
-        elif message == LOST:
+        elif message in (LOST, TERMINATED):
             if conn_index in connections:
                 connections.discard(conn_index)
                 if not connections:
@@ -432,6 +447,163 @@ def public_json(history, now):
     return json.dumps({'updated': to_time_str(now), 'tracking_since': history['tracking_since'], 'outages': outages})
 
 
+def read_tunnel(lines):
+    """Return [(time, state, first)] for the tunnel lines in the probe log."""
+    events = []
+    for line in lines:
+        try:
+            log = json.loads(line)
+            if 'tunnel' in log:
+                events.append((parse_time(log['time']), log['tunnel'], bool(log.get('first'))))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return events
+
+
+def ready_outages(events, seen, now):
+    """Return (outages, coverage) from the probe's record of the tunnel's /ready answer.
+
+    outages are (start, end, restarted) like find_outages, with start being when the
+    probe saw no connections, or cloudflared not answering (restarted). coverage is
+    the list of (begin, end) times the probe was recording the tunnel's state.
+    A state of 'unknown' ends coverage, since the answer wasn't understood.
+    """
+    outages = []
+    coverage = []
+    begin = None
+    outage_start = None
+    restarted = False
+    for time, state, first in events:
+        if state == TUNNEL_UNKNOWN:
+            if begin is not None:
+                coverage.append((begin, time))
+                begin = None
+            continue
+        if first:
+            # A new run of the probe. The last one ran until the last time it wrote anything.
+            if begin is not None:
+                before = [t for t in seen if t < time]
+                coverage.append((begin, max(before[-1], begin) if before else begin))
+            begin = time
+            if state == TUNNEL_READY and outage_start is not None:
+                outages.append((outage_start, time, restarted))
+                outage_start = None
+            continue
+        if begin is None:
+            begin = time
+        if state == TUNNEL_READY:
+            if outage_start is not None:
+                outages.append((outage_start, time, restarted))
+                outage_start = None
+        elif outage_start is None:
+            outage_start = time
+            restarted = state == TUNNEL_UNREACHABLE
+    if begin is not None:
+        coverage.append((begin, now))
+    if outage_start is not None:
+        outages.append((outage_start, None, restarted))
+    return outages, coverage
+
+
+def merge_outages(ready, from_log, coverage):
+    """Use /ready where the probe recorded it, and the cloudflared log elsewhere."""
+    elsewhere = [o for o in from_log if not any(begin <= o[0] <= end for begin, end in coverage)]
+    return sorted(ready + elsewhere, key=lambda o: o[0])
+
+
+def _overlaps(outage, others, now):
+    start, end, _ = outage
+    end = end or now
+    return any(start - TUNNEL_MATCH_SLACK <= (o_end or now) and o_start <= end + TUNNEL_MATCH_SLACK
+               for o_start, o_end, _ in others)
+
+
+def tunnel_disagreements(from_log, ready, coverage, now):
+    """Return [(kind, start, end)] where the log and /ready disagree inside covered time."""
+    found = []
+    for outage in from_log:
+        if any(b <= outage[0] <= e for b, e in coverage) and not _overlaps(outage, ready, now):
+            found.append(('log_only', outage[0], outage[1]))
+    for outage in ready:
+        if outage[1] is not None and not _overlaps(outage, from_log, now):
+            found.append(('ready_only', outage[0], outage[1]))
+    return found
+
+
+def probe_trouble_windows(states):
+    """Return (begin, end) for each stretch where the probe saw the connection broken.
+
+    end is None if it is still broken at the end of the log.
+    """
+    windows = []
+    begin = None
+    for time, state in states:
+        broken = state['link'] != 'up' or state.get('route') == 0 or state['internet'] == 0
+        if broken and begin is None:
+            begin = time
+        elif not broken and begin is not None:
+            windows.append((begin, time))
+            begin = None
+    if begin is not None:
+        windows.append((begin, None))
+    return windows
+
+
+def find_disagreements(windows, rows, now):
+    """Return probe trouble windows that no outage in the history explains."""
+    found = []
+    for begin, end in windows:
+        # One still going is the tunnel's to notice, which can take minutes.
+        if end is None or (end - begin).total_seconds() < CROSSCHECK_MIN_SECONDS:
+            continue
+        explained = False
+        for row in rows:
+            row_start = parse_time(row.get('detected', row['start'])) - MAX_START_CORRECTION
+            row_end = (parse_time(row['end']) if row['end'] else now) + LOOK_AFTER
+            if row_start <= end and begin <= row_end:
+                explained = True
+                break
+        if not explained:
+            found.append((begin, end))
+    return found
+
+
+def warn(message):
+    """Send a warning to the router's system log."""
+    try:
+        subprocess.run(['logger', '-t', 'updog-crosscheck', message], check=False)
+    except OSError:
+        pass
+
+
+def write_crosscheck(history, probe_states, now, state_dir, tunnel_found=()):
+    """Record where the records disagree, and log each new case once.
+
+    probe: the probe saw the connection broken but the history has no outage.
+    log_only / ready_only: cloudflared's log and its /ready endpoint disagree.
+    """
+    windows = probe_trouble_windows(probe_states)
+    items = [{'kind': 'probe', 'start': to_time_str(b), 'end': to_time_str(e), 'seconds': int((e - b).total_seconds())}
+             for b, e in find_disagreements(windows, history['rows'], now)]
+    items += [{'kind': kind, 'start': to_time_str(b), 'end': to_time_str(e) if e else None,
+               'seconds': int(((e or now) - b).total_seconds())} for kind, b, e in tunnel_found]
+    path = os.path.join(state_dir, 'crosscheck.json')
+    try:
+        with open(path, encoding='utf-8') as f:
+            known = {(item.get('kind', 'probe'), item['start']) for item in json.load(f).get('items', [])}
+    except (FileNotFoundError, ValueError, AttributeError):
+        known = None
+    messages = {
+        'probe': 'Probe saw the connection broken for %ds from %s but the history has no outage. Check the tunnel signals.',
+        'log_only': 'The cloudflared log shows an outage of %ds from %s that /ready did not. Check the probe or /ready.',
+        'ready_only': '/ready showed the tunnel down for %ds from %s but the cloudflared log shows no outage. Check the log parser.',
+    }
+    for item in items:
+        if known is not None and (item['kind'], item['start']) not in known:
+            warn(messages[item['kind']] % (item['seconds'], item['start']))
+    write_atomic(path, json.dumps({'updated': to_time_str(now), 'items': items}, indent=1))
+
+
 def write_atomic(path, text):
     # Rename into place so nothing can ever read a half-written file.
     temp_path = path + '.tmp'
@@ -451,7 +623,8 @@ def read_lines(path):
 def main(log_path=LOG_PATH, output_path=OUTPUT_PATH, state_dir=STATE_DIR, old_monitor_log=OLD_MONITOR_LOG):
     with open(log_path, encoding='utf-8', errors='replace') as f:
         outages, tracking_since = find_outages(read_events(f))
-    probe_states, reboots, probe_seen = read_probe(read_lines(os.path.join(state_dir, 'probe.log')))
+    probe_lines = read_lines(os.path.join(state_dir, 'probe.log'))
+    probe_states, reboots, probe_seen = read_probe(probe_lines)
     old_states, old_seen = read_old_monitor(read_lines(old_monitor_log))
     states, seen = combine_evidence(old_states, old_seen, probe_states, probe_seen)
 
@@ -466,6 +639,9 @@ def main(log_path=LOG_PATH, output_path=OUTPUT_PATH, state_dir=STATE_DIR, old_mo
         history = {}
 
     now = datetime.now(timezone.utc)
+    log_outages = outages
+    ready, coverage = ready_outages(read_tunnel(probe_lines), probe_seen, now)
+    outages = merge_outages(ready, log_outages, coverage)
     history = update_history(history, outages, tracking_since, states, reboots, now, seen)
 
     os.makedirs(state_dir, exist_ok=True)
@@ -476,6 +652,8 @@ def main(log_path=LOG_PATH, output_path=OUTPUT_PATH, state_dir=STATE_DIR, old_mo
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     write_atomic(output_path, render(history, now))
     write_atomic(os.path.join(os.path.dirname(output_path), 'outages.json'), public_json(history, now))
+    write_crosscheck(history, probe_states, now, state_dir,
+                     tunnel_disagreements(log_outages, ready, coverage, now))
 
 
 if __name__ == "__main__":

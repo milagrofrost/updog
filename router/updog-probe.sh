@@ -24,6 +24,8 @@ HEARTBEAT="$UPDOG_DIR/heartbeat"
 WAKE_PIPE="/tmp/updog-probe.$$.pipe"
 HEARTBEAT_FILE_SECONDS=300
 HEARTBEAT_LOG_SECONDS=3600
+# cloudflared's own health endpoint: how many connections the tunnel has to the edge.
+READY_URL="${READY_URL:-http://127.0.0.1:20241/ready}"
 MAX_LOG_BYTES=1000000
 KEEP_LOG_LINES=5000
 
@@ -91,6 +93,29 @@ stop_event_watcher() {
     rm -f "$WAKE_PIPE"
 }
 
+# Writes a line when the tunnel's state changes: ready (at least one connection),
+# none (the endpoint answers 503, so no connections), unreachable (cloudflared is
+# not answering at all) or unknown (an answer this script doesn't understand).
+last_tunnel=""
+record_tunnel() {
+    out=$(curl -s -m 2 -w ' %{http_code}' "$READY_URL" 2>/dev/null)
+    code=${out##* }
+    body=${out% *}
+    count=$(printf '%s' "$body" | sed -n 's/.*"readyConnections": *\([0-9][0-9]*\).*/\1/p')
+    case "$code" in
+        200) if [ -n "$count" ] && [ "$count" -gt 0 ]; then tunnel=ready; else tunnel=unknown; fi ;;
+        503) tunnel=none ;;
+        000) tunnel=unreachable ;;
+        *) tunnel=unknown ;;
+    esac
+    if [ "$tunnel" != "$last_tunnel" ]; then
+        first=""
+        [ -z "$last_tunnel" ] && first=',"first":1'
+        printf '{"time":"%s","tunnel":"%s","connections":%s%s}\n' "$(now)" "$tunnel" "${count:-0}" "$first" >> "$PROBE_LOG"
+        last_tunnel="$tunnel"
+    fi
+}
+
 mkdir -p "$UPDOG_DIR"
 
 # A heartbeat from a different boot means the router was off or restarting.
@@ -150,6 +175,7 @@ while :; do
         internet=$(check_internet)
     fi
     record_state
+    record_tunnel
 
     if [ $((timestamp - last_log_beat)) -ge "$HEARTBEAT_LOG_SECONDS" ]; then
         printf '{"time":"%s","event":"heartbeat"}\n' "$(now)" >> "$PROBE_LOG"

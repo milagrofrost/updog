@@ -84,6 +84,10 @@ Here's how it all started, back in 1.0:
 
 The tunnel can take a few minutes to notice, so the start time comes from the probe when it saw trouble first.
 
+The probe asks `cloudflared`'s own `/ready` endpoint how many connections it has, and writes a line whenever that changes: no connections is an outage, and `cloudflared` not answering counts as a tunnel restart. That's a documented endpoint, so it's steadier than the tunnel's log, whose wording changes between versions. The log is still read, for the times the probe wasn't recording, and as a second opinion.
+
+When the records disagree, `router/log-to-html.py` writes the case to `crosscheck.json` and the system log (`logread | grep updog-crosscheck`): the probe saw the connection broken but no outage was recorded, or the log and `/ready` don't match. Expect it to stay empty.
+
 ### Whose fault it was
 
 - **ISP:** the modem answered, but the internet didn't.
@@ -143,7 +147,7 @@ ingress:
 
 You can manage those ingress rules from the Zero Trust dashboard instead, which is how mine is set up.
 
-UpDog reads the tunnel's log, so turn the service and its log on in `/etc/config/cloudflared`:
+UpDog reads the tunnel's log and its `/ready` endpoint, so turn the service and its log on in `/etc/config/cloudflared`:
 
 ```
 config cloudflared 'config'
@@ -156,6 +160,8 @@ config cloudflared 'config'
 /etc/init.d/cloudflared enable
 /etc/init.d/cloudflared restart
 ```
+
+The probe looks for `/ready` at `http://127.0.0.1:20241/ready`, which is where `cloudflared` listens by default. Check with `curl http://127.0.0.1:20241/ready`, and set `READY_URL` at the top of `router/updog-probe.sh` if yours is on another port.
 
 Then add a CNAME for both `up.frostbit.in` and `uplog.frostbit.in` in Cloudflare DNS, pointing to `<your-tunnel-id>.cfargotunnel.com`.
 
