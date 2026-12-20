@@ -17,6 +17,7 @@ REPO="$(cd "$(dirname "$0")" && pwd)"
 # Repo file and where it goes on the router.
 FILES="router/log-to-html.py:/root/log-to-html.py
 router/updog-probe.sh:/root/updog-probe.sh
+router/speed-to-json.py:/root/speed-to-json.py
 router/updog-probe.init:/etc/init.d/updog-probe
 router/nginx.conf:/etc/nginx/nginx.conf"
 
@@ -41,6 +42,8 @@ changed_files() {
 check_router_setup() {
     remote 'grep -q log-to-html /etc/crontabs/root' || echo "Warning: no cron job runs log-to-html.py"
     remote 'python3 -c "import pytz"' 2>/dev/null || echo "Warning: pytz isn't installed on the router"
+    remote 'grep -q speed-to-json /etc/crontabs/root' || echo "Warning: no cron job runs speed-to-json.py (the speed section stays hidden without it)"
+    remote 'test -s /root/speed-api.token' || echo "Warning: no API token at /root/speed-api.token for speed-to-json.py"
 }
 
 status() {
@@ -72,6 +75,10 @@ validate() {
     source="$1"
     new="$PREFIX$2.new"
     case "$source" in
+        *speed-to-json.py)
+            # It needs the speed test app's API and a token, so only check that it parses.
+            remote "python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' '$new'"
+            ;;
         *.py)
             # Runs it on copies of the real logs, without touching the live page or history.
             remote "set -e

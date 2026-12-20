@@ -68,6 +68,7 @@ flowchart TD
 | [`page/`](page/) | Cloudflare Pages | The status page, which can also install as an app |
 | [`router/nginx.conf`](router/nginx.conf) | Router | Answers `okayokayokay` on `up.frostbit.in/test`, and serves the history on `uplog.frostbit.in` |
 | [`router/log-to-html.py`](router/log-to-html.py) | Router, from cron | Works out the outages from the tunnel log and the probe log |
+| [`router/speed-to-json.py`](router/speed-to-json.py) | Router, from cron | Optional. Turns a speed test app's results into `speed.json` for the page's "How fast is it?" section |
 | [`router/updog-probe.sh`](router/updog-probe.sh) | Router, always on | Records the state of the link, modem, gateway and internet |
 | [`worker/`](worker/) | Cloudflare Workers | Checks the router from outside, keeps a copy of the history, and counts reports |
 | [`deploy.sh`](deploy.sh) | Your PC | Updates the router from this repo |
@@ -179,6 +180,16 @@ Then add this cron job on the router:
 
 ```bash
 */5 * * * * /usr/bin/python3 /root/log-to-html.py
+```
+
+**Optional: show your speed tests.** The page has a "How fast is it?" section that stays hidden until `/www/logs/speed.json` exists. [`router/speed-to-json.py`](router/speed-to-json.py) builds it from a [Speedtest Tracker](https://github.com/alexjustesen/speedtest-tracker) instance. It publishes only daily and hour-of-day summaries, never your IP address or test server.
+
+1. In Speedtest Tracker, create an API token with only the `results:read` ability.
+2. On the router, save it where only root can read it: `/root/speed-api.token` (`chmod 600`). Never commit it.
+3. Add this cron job, with your instance's address:
+
+```bash
+7 * * * * /usr/bin/python3 /root/speed-to-json.py http://192.168.1.50
 ```
 
 ### 4. Deploy the status page
