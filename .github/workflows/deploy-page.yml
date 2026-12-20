@@ -1,0 +1,44 @@
+name: Deploy page
+
+# Merging a change to the status page puts it on updog.frostbit.in.
+# The router scripts and the Worker are not deployed here; see the README.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'page/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Two merges in a row deploy one after the other, never at the same time.
+concurrency:
+  group: deploy-page
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check the service worker
+        run: node --check page/sw.js
+      - name: Check the Cloudflare secrets exist
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || {
+            echo "::error::Add the CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID repository secrets. The README says how."
+            exit 1
+          }
+      - name: Deploy the page
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@4.176.0 pages deploy page --project-name updog-frostbit --branch main

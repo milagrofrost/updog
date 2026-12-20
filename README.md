@@ -200,6 +200,11 @@ Create a Cloudflare Pages project, then deploy the `page` folder and bind it to 
 wrangler pages deploy page --project-name updog-frostbit --branch main
 ```
 
+To deploy from GitHub instead, [`deploy-page.yml`](.github/workflows/deploy-page.yml) runs that command whenever a change to `page/` is merged to `main`. It needs two repository secrets (Settings > Secrets and variables > Actions):
+
+- `CLOUDFLARE_API_TOKEN`: a token with only **Account > Cloudflare Pages > Edit**, limited to your account.
+- `CLOUDFLARE_ACCOUNT_ID`: shown in the Cloudflare dashboard's URL and on the Workers & Pages overview.
+
 Deploying the whole folder also makes the page installable as an app, with no app store involved. Android browsers offer an install button, and on iPhone the page explains how to use **Share > Add to Home Screen**.
 
 [`page/sw.js`](page/sw.js) lets the app open with no internet, by storing only the page and its icons. **Don't let it store the status check or outage data**, because a cached answer would show green during an outage. If nothing at all is reachable, the page says "Can't tell" rather than blaming the neighborhood.
