@@ -35,6 +35,8 @@
             --bar-minor: #e2a93b;
             --bar-major: #d0453c;
             --bar-none: #dcd8cf;
+            --speed-down: #2f6db3;
+            --speed-up: #b8651a;
             --text-on-white: #23262a;
         }
         @media (prefers-color-scheme: dark) {
@@ -48,6 +50,8 @@
                 --down: #bf3028;
                 --bar-ok: #3f8f66;
                 --bar-none: #393d43;
+                --speed-down: #6aa6e8;
+                --speed-up: #e69a52;
             }
         }
         * { box-sizing: border-box; }
@@ -287,6 +291,29 @@
         @media (prefers-reduced-motion: reduce) {
             .hero { transition: none; }
         }
+
+        .speed-chart { display: block; width: 100%; height: auto; margin-top: 10px; }
+        .speed-chart text { fill: var(--muted); font-size: 11px; }
+        .speed-chart .grid { stroke: var(--line); stroke-width: 1; }
+        .speed-chart .line { fill: none; stroke-width: 2; stroke-linejoin: round; }
+        .speed-chart .low { stroke-width: 1.5; stroke-dasharray: 3 3; opacity: 0.7; }
+        .speed-down { color: var(--speed-down); }
+        .speed-up { color: var(--speed-up); }
+        .key { display: inline-block; width: 14px; height: 0; margin-right: 6px; vertical-align: middle; border-top: 3px solid currentColor; }
+        .key.dashed { border-top: 2px dashed currentColor; }
+        .hours {
+            display: grid;
+            grid-template-columns: repeat(24, 1fr);
+            gap: 2px;
+            align-items: end;
+            height: 90px;
+            margin: 10px 0 6px;
+        }
+        .hours .hour { display: flex; align-items: end; justify-content: center; gap: 1px; height: 100%; }
+        .hours .hour i { flex: 1; min-width: 0; border-radius: 1px 1px 0 0; }
+        .hours .hour .d { background: var(--speed-down); }
+        .hours .hour .u { background: var(--speed-up); }
+        .hour-labels { display: grid; grid-template-columns: repeat(4, 1fr); font-size: 13px; color: var(--muted); }
     </style>
 </head>
 <body>
@@ -321,6 +348,12 @@
         <div id="history"><p class="muted">Loading outage history&hellip;</p></div>
     </section>
 
+    <section id="speed" hidden>
+        <h2>How fast is it?</h2>
+        <p class="muted">Matt's speed test runs every hour. If your internet feels slow, compare it with this to see whether the neighborhood's connection was slow too.</p>
+        <div id="speed-body"></div>
+    </section>
+
     <footer>
         <p>The outage history only shows what one house's connection saw, so another street could have a different story.</p>
         <p>Reports are anonymous and only counted once per household each hour. Anyone with the link can tap the button, so treat the count as a hint.</p>
@@ -334,6 +367,7 @@
 <script>
     const STATUS_URL = 'https://up.frostbit.in/test';
     const HISTORY_URL = 'https://uplog.frostbit.in/outages.json';
+    const SPEED_URL = 'https://uplog.frostbit.in/speed.json';
     const EDGE_URL = '/api';
     const STATUS_TEXT = 'okayokayokay';
     const STATUS_TIMEOUT_MS = 5000;
@@ -712,12 +746,145 @@
         }
     }
 
+    /* ----- How fast is it? ----- */
+
+    const SVG_NS = 'http://www.w3.org/2000/svg';
+
+    function svg(tag, attributes, text) {
+        const node = document.createElementNS(SVG_NS, tag);
+        for (const [name, value] of Object.entries(attributes || {})) node.setAttribute(name, value);
+        if (text !== undefined) node.textContent = text;
+        return node;
+    }
+
+    function middle(values) {
+        const sorted = [...values].sort((a, b) => a - b);
+        const mid = Math.floor(sorted.length / 2);
+        return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+    }
+
+    function mbps(value) {
+        return `${Math.round(value)} Mbps`;
+    }
+
+    function hourName(hour) {
+        return `${hour % 12 || 12} ${hour < 12 ? 'AM' : 'PM'}`;
+    }
+
+    function dayNumber(text) {
+        return Date.UTC(...text.split('-').map((part, i) => i === 1 ? Number(part) - 1 : Number(part))) / DAY_MS;
+    }
+
+    function speedChart(daily) {
+        const width = 600, height = 180, left = 44, right = 8, top = 8, bottom = 22;
+        const top_value = Math.max(100, Math.ceil(Math.max(...daily.map(d => Math.max(d.down_median, d.up_median))) / 100) * 100);
+        const first = dayNumber(daily[0].date);
+        const span = Math.max(1, dayNumber(daily[daily.length - 1].date) - first);
+        const x = d => left + (dayNumber(d.date) - first) / span * (width - left - right);
+        const y = value => top + (1 - value / top_value) * (height - top - bottom);
+        const path = field => daily.map(d => `${x(d).toFixed(1)},${y(d[field]).toFixed(1)}`).join(' ');
+
+        const chart = svg('svg', { viewBox: `0 0 ${width} ${height}`, class: 'speed-chart', role: 'img',
+            'aria-label': `Download and upload speed for each of the last ${daily.length} days with data. Download is typically ${mbps(middle(daily.map(d => d.down_median)))}, upload ${mbps(middle(daily.map(d => d.up_median)))}.` });
+        for (let i = 0; i <= 4; i++) {
+            const value = top_value * i / 4;
+            chart.append(svg('line', { class: 'grid', x1: left, x2: width - right, y1: y(value), y2: y(value) }),
+                svg('text', { x: left - 6, y: y(value) + 4, 'text-anchor': 'end' }, Math.round(value)));
+        }
+        const ends = [daily[0], daily[daily.length - 1]];
+        ends.forEach((d, i) => chart.append(svg('text', { x: i ? width - right : left, y: height - 4, 'text-anchor': i ? 'end' : 'start' },
+            new Date(d.date + 'T12:00:00').toLocaleDateString([], { month: 'short', day: 'numeric' }))));
+        for (const [name, color] of [['down', 'speed-down'], ['up', 'speed-up']]) {
+            const group = svg('g', { class: color, stroke: 'currentColor' });
+            group.append(svg('polyline', { class: 'line low', points: path(name + '_low') }),
+                svg('polyline', { class: 'line', points: path(name + '_median') }));
+            chart.append(group);
+        }
+        return chart;
+    }
+
+    function hourChart(hourly) {
+        const top_value = Math.max(...hourly.map(h => Math.max(h.down_average, h.up_average)));
+        const byHour = new Map(hourly.map(h => [h.hour, h]));
+        const grid = el('div', 'hours');
+        grid.setAttribute('role', 'img');
+        grid.setAttribute('aria-label', 'Average download and upload speed for each hour of the day.');
+        for (let hour = 0; hour < 24; hour++) {
+            const cell = el('div', 'hour');
+            const data = byHour.get(hour);
+            if (data) {
+                const down = el('i', 'd'), up = el('i', 'u');
+                down.style.height = `${data.down_average / top_value * 100}%`;
+                up.style.height = `${data.up_average / top_value * 100}%`;
+                cell.title = `${hourName(hour)}: about ${mbps(data.down_average)} down, ${mbps(data.up_average)} up`;
+                cell.append(down, up);
+            }
+            grid.append(cell);
+        }
+        const labels = el('div', 'hour-labels');
+        [0, 6, 12, 18].forEach(hour => labels.append(el('span', '', hourName(hour))));
+        return [grid, labels];
+    }
+
+    function keyFor(className, text, dashed) {
+        const item = el('span', className);
+        item.append(el('span', dashed ? 'key dashed' : 'key'), document.createTextNode(text));
+        return item;
+    }
+
+    function renderSpeed(data) {
+        const daily = data.daily || [];
+        const hourly = data.hourly || [];
+        if (!daily.length) return;
+        const parts = [];
+
+        const stats = el('div', 'stats');
+        stats.append(
+            stat('Typical download', mbps(middle(daily.map(d => d.down_median))), `Slowest tenth: ${mbps(middle(daily.map(d => d.down_low)))}`),
+            stat('Typical upload', mbps(middle(daily.map(d => d.up_median))), `Slowest tenth: ${mbps(middle(daily.map(d => d.up_low)))}`),
+            stat('Typical delay', `${Math.round(middle(daily.map(d => d.ping_median)))} ms`, 'Lower is better'));
+        parts.push(stats);
+
+        const days = el('div', 'panel');
+        days.append(el('h3', '', 'Each day'));
+        days.append(speedChart(daily));
+        const legend = el('div', 'legend');
+        legend.append(keyFor('speed-down', 'Download'), keyFor('speed-up', 'Upload'), el('span', '', 'Dashed lines show the slow end of each day.'));
+        days.append(legend);
+        parts.push(days);
+
+        if (hourly.length) {
+            const hours = el('div', 'panel');
+            hours.style.marginTop = '8px';
+            hours.append(el('h3', '', 'Time of day'), el('p', 'muted small', 'Average speed for each hour, in Eastern time.'), ...hourChart(hourly));
+            const hourLegend = el('div', 'legend');
+            hourLegend.append(keyFor('speed-down', 'Download'), keyFor('speed-up', 'Upload'));
+            hours.append(hourLegend);
+            parts.push(hours);
+        }
+
+        const since = new Date(daily[0].date + 'T12:00:00').toLocaleDateString([], { month: 'long', day: 'numeric', year: 'numeric' });
+        parts.push(el('p', 'muted small', `One house's tests since ${since}, not a promise from the provider. Updates every hour.`));
+        byId('speed-body').replaceChildren(...parts);
+        byId('speed').hidden = false;
+    }
+
+    async function loadSpeed() {
+        // The section stays hidden until the numbers arrive, so a missing file shows nothing broken.
+        try {
+            const response = await fetch(SPEED_URL, { cache: 'no-store' });
+            if (response.ok) renderSpeed(await response.json());
+        } catch {
+            /* Keep whatever is already showing. */
+        }
+    }
+
     function refresh() {
         checkStatus();
         loadEdge();
     }
 
-    byId('again').addEventListener('click', () => { refresh(); loadHistory(); });
+    byId('again').addEventListener('click', () => { refresh(); loadHistory(); loadSpeed(); });
     byId('report').addEventListener('click', sendReport);
 
     /* ----- Installing it as an app ----- */
@@ -776,8 +943,9 @@
 
     refresh();
     loadHistory();
+    loadSpeed();
     setInterval(() => { if (!document.hidden) refresh(); }, RECHECK_MS);
-    setInterval(() => { if (!document.hidden) loadHistory(); }, HISTORY_RELOAD_MS);
+    setInterval(() => { if (!document.hidden) { loadHistory(); loadSpeed(); } }, HISTORY_RELOAD_MS);
     document.addEventListener('visibilitychange', () => { if (!document.hidden) { refresh(); loadHistory(); } });
 </script>
 </body>

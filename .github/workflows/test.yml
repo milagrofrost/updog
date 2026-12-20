@@ -24,6 +24,8 @@ jobs:
       - run: pip install pytz
       - run: python -m unittest test_log_to_html
         working-directory: router
+      - run: python -m unittest test_speed_to_json
+        working-directory: router
 
   worker:
     runs-on: ubuntu-latest
