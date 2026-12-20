@@ -39,6 +39,13 @@ jobs:
       - name: Check the service worker
         run: node --check page/sw.js
 
+  router-playbook:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install ansible-core
+      - run: ansible-playbook --syntax-check -i localhost, router/deploy.yml
+
   shell-scripts:
     runs-on: ubuntu-latest
     steps:

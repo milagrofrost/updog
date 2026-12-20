@@ -1,0 +1,84 @@
+# Installs UpDog's scripts and nginx config on the OpenWrt router, using the files in this repo.
+# This is what Semaphore runs. From a PC, ./deploy.sh does the same job without Ansible.
+#
+#   ansible-playbook -i ROUTER_ADDRESS, -u root router/deploy.yml --check --diff
+#
+# Semaphore: Task Templates -> New -> Ansible Playbook, playbook router/deploy.yml, an inventory that
+# holds the router (ansible_user=root, ansible_python_interpreter=/usr/bin/python3) and an SSH key.
+# Run it as a dry run first. If the router already matches the repo it reports changed=0.
+#
+# To be told when the router drifts from the repo, schedule a dry run with
+#   --check --diff -e fail_on_drift=true
+# A difference, a missing cron job or a missing API token then fails the run, so it can alert.
+# A normal deploy ignores the option.
+#
+# Each file is checked before it is installed: scripts must parse and nginx must accept its config.
+# nginx and the probe restart only when their own file changed. The old version of a file is not
+# kept, so use git to go back.
+- name: Install UpDog on the router
+  hosts: all
+  gather_facts: false
+  vars:
+    fail_on_drift: false
+    files:
+      - { src: log-to-html.py, dest: /root/log-to-html.py, mode: '0755', check: "python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' %s" }
+      - { src: speed-to-json.py, dest: /root/speed-to-json.py, mode: '0644', check: "python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' %s" }
+      - { src: updog-probe.sh, dest: /root/updog-probe.sh, mode: '0755', check: 'sh -n %s' }
+      - { src: updog-probe.init, dest: /etc/init.d/updog-probe, mode: '0755', check: 'sh -n %s' }
+      - { src: nginx.conf, dest: /etc/nginx/nginx.conf, mode: '0644', check: 'nginx -t -c %s' }
+    # Set up by hand (see the README), so the playbook only checks they are there.
+    cron_jobs: [log-to-html, speed-to-json]
+    speed_token: /root/speed-api.token
+  tasks:
+    - name: Install the scripts and config
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/{{ item.src }}"
+        dest: "{{ item.dest }}"
+        mode: "{{ item.mode }}"
+        validate: "{{ item.check }}"
+      loop: "{{ files }}"
+      loop_control:
+        label: "{{ item.dest }}"
+      register: installed
+
+    - name: Restart the probe when it changed
+      ansible.builtin.shell: /etc/init.d/updog-probe enable; /etc/init.d/updog-probe restart
+      when: installed.results | selectattr('item.dest', 'in', ['/root/updog-probe.sh', '/etc/init.d/updog-probe']) | selectattr('changed') | list | length > 0
+
+    - name: Restart nginx when its config changed
+      ansible.builtin.command: /etc/init.d/nginx restart
+      when: installed.results | selectattr('item.dest', 'equalto', '/etc/nginx/nginx.conf') | selectattr('changed') | list | length > 0
+
+    - name: Look for the cron jobs
+      ansible.builtin.command: grep -q {{ item }} /etc/crontabs/root
+      loop: "{{ cron_jobs }}"
+      register: cron_found
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Look for the speed API token
+      ansible.builtin.command: test -s {{ speed_token }}
+      register: token_found
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Say what is missing
+      ansible.builtin.set_fact:
+        missing: >-
+          {{ (cron_found.results | selectattr('rc', 'ne', 0) | map(attribute='item') | map('regex_replace', '^(.*)$', 'cron job for \1') | list)
+             + (['API token ' ~ speed_token] if token_found.rc != 0 else []) }}
+
+    - name: Warn about anything missing
+      ansible.builtin.debug:
+        msg: "Missing on the router: {{ missing | join(', ') }}"
+      when: missing | length > 0
+
+    - name: Fail when the router differs from the repo
+      ansible.builtin.fail:
+        msg: >-
+          The router differs from the repo.
+          Changed: {{ installed.results | selectattr('changed') | map(attribute='item.dest') | list }}.
+          Missing: {{ missing }}.
+      when: fail_on_drift | bool and (installed is changed or missing | length > 0)
