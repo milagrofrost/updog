@@ -176,6 +176,8 @@ Run this from your PC:
 ROUTER=root@192.168.1.1 ./deploy.sh deploy
 ```
 
+Prefer Ansible or Semaphore? [`router/deploy.yml`](router/deploy.yml) does the same job. Run it as a dry run (`--check --diff`) for a drift check: add `-e fail_on_drift=true` and it fails when the router differs from the repo, or a cron job or the speed API token is missing.
+
 Then add this cron job on the router:
 
 ```bash
